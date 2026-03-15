@@ -123,5 +123,67 @@ Based on the provided context, it appears that the Stream API is a major part of
 ----------------
 
 ```
+### Using Retreival Augmentation Advice
+``` java
+@Service
+public class ArchivistAiService {
 
+    private final ChatClient chatClient;
+    private final VectorStore vectorStore;
+    private final ChatClient.Builder chatClientBuilder;
+
+    public ArchivistAiService(ChatClient.Builder builder, VectorStore vectorStore, ChatMemory chatMemory) {
+        this.vectorStore = vectorStore;
+        this.chatClientBuilder = builder; // We need the builder for the transformer
+
+        this.chatClient = builder
+                .defaultSystem("""
+                        You are a specialized Knowledge Retrieval Assistant.
+                        Your ONLY source of truth is the provided context from the user's notes.
+
+                        RULES:
+                        1. If the answer is not found in the context, say: "I don't have any notes on that topic."
+                        2. Do NOT use your internal knowledge about programming, history, or science.
+                        3. If the context is empty, do NOT try to be helpful; simply state you don't have the notes.
+                        4. Keep your answers concise and based strictly on the text provided.
+                        """)
+                .defaultAdvisors(new MessageChatMemoryAdvisor(chatMemory))
+                .build();
+    }
+
+    public String chatWithNotes(String message, Long folderId) {
+        
+        // 1. THE TRANSFORMER: This turns "Tell me more" into "Tell me more about Java Virtual Threads"
+        // by looking at the ChatMemory history.
+        var queryTransformer = CompressionQueryTransformer.builder()
+                .chatClientBuilder(chatClientBuilder) 
+                .build();
+
+        // 2. THE RETRIEVER: Encapsulates your VectorStore and the Folder Filter
+        String filterString = "folder_id == " + folderId;
+        var expression = new FilterExpressionTextParser().parse(filterString);
+        var retriever = VectorStoreDocumentRetriever.builder()
+                .vectorStore(vectorStore)
+                .similarityThreshold(0.5)
+                .topK(4)
+                .filterExpression(expression)
+                .build();
+
+        // 3. THE RAG ADVISOR: Orchestrates the transformation and the search
+        var ragAdvisor = RetrievalAugmentationAdvisor.builder()
+                .queryTransformers(queryTransformer) 
+                .documentRetriever(retriever)
+                .build();
+
+        return chatClient.prompt()
+                .user(message)
+                // We use the RAG Advisor instead of QuestionAnswerAdvisor
+                .advisors(ragAdvisor, new LoggingAdvisor())
+                // Set the session ID so the Transformer knows which history to use
+                .advisors(spec -> spec.param(AbstractChatMemoryAdvisor.CHAT_MEMORY_CONVERSATION_ID_KEY, "user_session_" + folderId))
+                .call()
+                .content();
+    }
+}
+```
 
